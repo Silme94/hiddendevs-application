@@ -1,3 +1,6 @@
+-- Connected Discord-GitHub
+-- Discord : silme94 / Roblox : Silme94
+
 -- WaveService
 
 -- this is a module script used in a modular architecture
