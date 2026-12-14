@@ -5,7 +5,7 @@
 
 -- this is a module script used in a modular architecture
 -- this script will handle everything related to the waves and the mobs
--- handle mob's death, spawn, movement but it does not implement the internal behavior of mobs, collision groups or towers
+-- including mob's death, spawn, movement but it does not implement the internal behavior of mobs, collision groups or towers
 
 local WaveService = {}
 
