@@ -310,30 +310,35 @@ local function moveMob(mob: Model, humanoid: Humanoid, waypoints: {BasePart}, se
 	-- has different consequences depending on whether the mob is a boss or a regular mob.
 	if mob.Parent and humanoid.Health > 0 then
 		if mob:GetAttribute("MobType") == "Boss" then
-			-- wait at the end of the path until towers actually defeat the boss.
+			-- keep the boss alive and inside MobFolder at the end of its route.
 			return
 		end
-		state.remaining = math.max(state.remaining - 1, 0) -- we decrease the remaining mobs count
-		updateWaveStatus(services, state) -- we update the wave status
-		mob:Destroy() -- we delete the mob
+
+		-- a regular mob that reaches the final waypoint has completed its route,
+		-- so it must be removed from the remaining count before its instance is destroyed.
+		state.remaining = math.max(state.remaining - 1, 0) 
+		updateWaveStatus(services, state) 
+		mob:Destroy()
 	end
 end
 
--- function to send to the client the health of the boss
+-- connects the boss humanoid's health state to the shared client side health bar
 local function connectBossHealth(services: Dependencies, mob: Model, humanoid: Humanoid)
 	local function sendHealth()
 		if mob.Parent then
-			services.UpdateHealthbar:FireAllClients(humanoid.Health, humanoid.MaxHealth) -- we send the health to the client
+			-- send both current and maximum health so clients can calculate the health bar fill ratio
+			services.UpdateHealthbar:FireAllClients(humanoid.Health, humanoid.MaxHealth) 
 		end
 	end
 	
-	-- we sendHealth is called once immediately so the ui shows the correct hp the moment the bar appears
+	-- sendHealth is called once immediately so the ui shows the correct hp the moment the bar appears
 	sendHealth()
-	-- connect an event so everytime the health change we send it to the clients
+	
 	humanoid.HealthChanged:Connect(sendHealth)
 end
 
--- function to handle the mob death and prevent duplicate execution
+
+-- handle the transition from an active mob to a defeated mob
 local function connectMobDeath(
 	services: Dependencies,
 	mob: Model,
@@ -341,80 +346,93 @@ local function connectMobDeath(
 	state: WaveState,
 	isBoss: boolean
 )
-	-- a variable to check if we already handled the mob death
+	-- this ensures that one mob can only decrement WaveState.remaining once
 	local deathHandled = false
 	
 	-- connect the death event
 	humanoid.Died:Connect(function()
-		-- if we already handled the death or the mob is not dead we exit
+			
 		if deathHandled or humanoid.Health > 0 then
 			return
 		end
 		
-		deathHandled = true -- we set the variable to true
-		mob:SetAttribute("IsDying", true) -- we set the attribute to true
-		state.remaining = math.max(state.remaining - 1, 0) -- we decrease the remaining mobs count
-		updateWaveStatus(services, state) -- we update the wave status
+		deathHandled = true 
+		-- expose the mob's death through an attribute so other systems
+		-- that inspect this instance such as towers can recognize that it is no longer active
+		mob:SetAttribute("IsDying", true)
+
+		-- update wave progression immediately when the mob dies
+
+		state.remaining = math.max(state.remaining - 1, 0) 
+		updateWaveStatus(services, state)
 		
-		-- we wait DEATH_CLEANUP_DELAY before deleting the mob
+		-- model cleanup is intentionally delayed (to play the death animation) and must not affect the logical mob count
 		task.delay(DEATH_CLEANUP_DELAY, function()
 			if mob.Parent then
 				mob:Destroy()
 			end
 
 			if isBoss then
-				services.HideHealthbar:FireAllClients() -- if this is the boss we hide the healthbar
+				services.HideHealthbar:FireAllClients() -- remove the shared boss health bar once the boss death animation has finished
 			end
 		end)
 	end)
 end
 
--- function to spawn a mob
+-- creates and initializes a mob from its configured type
+-- yhe template is cloned, its humanoid and gameplay attributes are configured,
+-- and its lifecycle handlers are connected before it becomes part of the active mob container.
 local function spawnMob(
 	mobName: string,
 	services: Dependencies,
 	waypoints: {BasePart},
 	state: WaveState
 ): Model?
+	 -- translate the logical wave configuration name into the actual asset name
+	local templateName = MobTemplateNames[mobName]
+	local template = services.MobTemplates:FindFirstChild(templateName) 
 	
-	local templateName = MobTemplateNames[mobName] -- we get the mob template name
-	local template = services.MobTemplates:FindFirstChild(templateName) -- we get the mob template with his name
-	
-	-- if we cant find the mob template we warn and exit
+	-- validation normally catches missing templates during startup
+	-- keep this runtimeas a safeguard for assets being removed or modified afterward
 	if not template or not template:IsA("Model") then
 		warn("Mob template not found: " .. templateName)
 		return nil
 	end
 	
-	
-	local mob = template:Clone() -- we clone the mob template
-	local humanoid = mob:FindFirstChildOfClass("Humanoid") -- we get the mob humanoid
+	-- create an independent instance so each spawned mob can maintain its own
+	local mob = template:Clone() 
+	local humanoid = mob:FindFirstChildOfClass("Humanoid") 
 
-	if not humanoid then -- if there is no humanoid we print a warn and exit
+	if not humanoid then -- a valid Humanoid is required by the movement, health, and death systems
 		warn("Mob template has no Humanoid: " .. templateName)
 		mob:Destroy()
 		return nil
 	end
 
-	humanoid.BreakJointsOnDeath = false -- we disable the joints break on death
-	mob:SetAttribute("IsDying", false) -- we set the IsDying attribute to false
-	mob:SetAttribute("MobType", mobName) -- we set the MobType attribute to the mob name
-	
-	local firstWaypoint = waypoints[1] -- we get the first waypoint
-	if firstWaypoint then -- if there is a first waypoint 
-		mob:PivotTo(firstWaypoint.CFrame) -- we position the mob at the first waypoint
+	humanoid.BreakJointsOnDeath = false -- preserve the character rig after death so its death animation can play before DEATH_CLEANUP_DELAY removes the model
+	mob:SetAttribute("IsDying", false)
+	mob:SetAttribute("MobType", mobName)
+
+	-- use the first route waypoint as the spawn position so the mob starts
+	-- at the entrance of the path rather than at its original template position
+	local firstWaypoint = waypoints[1] 
+	if firstWaypoint then 
+		mob:PivotTo(firstWaypoint.CFrame)
 	end
-	
-	services.CollisionService.Assign(mob, "Mob") -- we assign the mob to the "Mob" collision group
-	local isBoss = mobName == "Boss" -- we check if the mob is the boss
-	
-	-- we connect the mob death event
+
+	-- delegate collision group assignment to CollisionService so all spawned mobs
+	-- follow the  physics interaction rules (avoid collision between mobs)
+	services.CollisionService.Assign(mob, "Mob")
+	local isBoss = mobName == "Boss" 
+
+	-- register the death handler before parenting the mob, ensuring its lifecycle is already monitored
 	connectMobDeath(services, mob, humanoid, state, isBoss)
 
-	mob.Parent = services.MobFolder -- we parent the mob to the mob folder
+	mob.Parent = services.MobFolder -- expose the fully initialized instance to the other gameplay systems
 
-	if isBoss then -- if the mob is the boss 
-		connectBossHealth(services, mob, humanoid) -- show the healthbar
+	-- only the boss needs this additional health synchronization with client  ui
+	if isBoss then 
+		connectBossHealth(services, mob, humanoid) -
 	end
 	
 	-- we use task.spawn so the function return immediately and multiple mobs can move concurrently without blocking the spawn loop
@@ -423,65 +441,80 @@ local function spawnMob(
 	return mob
 end
 
--- function to run the waves
+-- waits until the current wave has completely cleared the active mob container
+-- both living mobs and temporarily retained dead models must be accounted for before the next wave can begin.
 local function waitForWaveToFinish(services: Dependencies)
-	repeat -- do while loop
-		task.wait(0.1) -- we do nothing
+	repeat 
+		task.wait(0.1) -- periodically check the container instead of continuously polling every frame.
 	until getAliveMobCount(services.MobFolder) == 0 -- stop until there is no mob alive
-		and #services.MobFolder:GetChildren() == 0 -- this second check  is necessary because dead mobs are kept around for DEATH_CLEANUP_DELAY s to play their death animation
+		and #services.MobFolder:GetChildren() == 0 
+	-- getAliveMobCount() alone is not sufficient because dead models remain parented
+	-- during their death animation. Wait for the container itself to become empty
+	-- before allowing the next wave to start
 end
 
--- run a single wave
+-- run the complete lifecycle of one wave
+-- initialize its shared runtime state, spawn its configured mobs,
+-- wait for their removal, then announce completion before the next wave
 local function runWave(
 	wave: WaveDefinition,
 	services: Dependencies,
 	waypoints: {BasePart}
 )
-	local total = getMobCount(wave.mobs) -- we get the total number of mobs
-	local state: WaveState = { -- we create the wave state
-		name = wave.name, -- we set the wave name
-		total = total, -- we set the total number of mobs
-		remaining = total, -- we set the remaining number of mobs
+	local total = getMobCount(wave.mobs) -- calculate the initial mob count so the wave counter has a fixed reference
+	-- this state is shared with every spawned mob movement and death handlers
+	
+	local state: WaveState = { 
+		name = wave.name, 
+		total = total, 
+		remaining = total, 
 	}
 
-	updateWaveStatus(services, state) -- we update the wave status
+	updateWaveStatus(services, state)
 
-	local spawnList = createSpawnList(wave.mobs, wave.name ~= "5") -- we create the spawn list, we exclude 5 because this is the boss wave
-	
-	for _, mobName in ipairs(spawnList) do -- for each mob in the spawn list...
-		spawnMob(mobName, services, waypoints, state) -- ... we spawn the mob
-		task.wait(MOB_SPAWN_INTERVAL) -- we wait MOB_SPAWN_INTERVAL seconds before spawning the next mob
+	-- disable the additional shuffle for wave 5, which contains the boss
+	local spawnList = createSpawnList(wave.mobs, wave.name ~= "5") 
+
+	-- each entry represents one individual mob instance, while spawnMob()
+	-- handles its initialization and starts its navigation independently
+	for _, mobName in ipairs(spawnList) do 
+		spawnMob(mobName, services, waypoints, state) 
+		task.wait(MOB_SPAWN_INTERVAL) -- we wait WAVE_BREAK_DURATION seconds before starting the next wave instead of releasing the entire wave into the game at once
 	end
 
-	waitForWaveToFinish(services) -- we wait for the wave to finish
-	services.UpdateStatus:FireAllClients("Wave " .. wave.name .. " cleared") -- we fire the wave cleared event
-	task.wait(WAVE_BREAK_DURATION) -- we wait WAVE_BREAK_DURATION seconds before starting the next wave
+	waitForWaveToFinish(services) 
+	services.UpdateStatus:FireAllClients("Wave " .. wave.name .. " cleared")-- notify clients only after every mob has been removed from the active container
+	task.wait(WAVE_BREAK_DURATION) -- provide an intermission between waves before runWaves() starts the next one
+	
 end
 
--- main loop of service
+-- controls the progression by preparing the waypoint route and executing each configured wave sequentially
 local function runWaves(services: Dependencies)
-	task.wait(FIRST_WAVE_DELAY) -- we wait FIRST_WAVE_DELAY seconds before starting the game
+	task.wait(FIRST_WAVE_DELAY) -- allow the rest of the game to finish its initialization before the first wave begins
 
-	local waypoints = getSortedWaypoints(services.Waypoints) -- we get the waypoints 
-	if #waypoints == 0 then  -- if there is no waypoints, we stop
-		-- waypoints are required
+	-- resolve the route once and reuse the same ordered waypoint sequence for every mob spawned throughout the match
+	local waypoints = getSortedWaypoints(services.Waypoints) 
+	if #waypoints == 0 then 
 		warn("Wave service stopped because no waypoints are available")
 		return
 	end
 	
 	-- runWave(Waves[5], services, waypoints) -- debug purpose 
 	
-	-- for each wave...
+	-- each call completes the current wave and its intermission before the loop advances to the next configured wave
 	for _, wave in ipairs(Waves) do
-		runWave(wave, services, waypoints) -- we run the wave
+		runWave(wave, services, waypoints) 
 	end
 end
 
 -- the only public function of the module
 -- function called by ServerScriptService.Init with injected dependencies
 function WaveService.Start(services: Dependencies)
-	validateWaves(services) -- we validate the configuration first
-	task.spawn(runWaves, services) -- then we run the waves on a separate thread so the function return immediatly and dont block the caller's initialization 
+	-- validate dependencies and wave configuration so startup errors are reported before the execution of the game
+	validateWaves(services)
+	task.spawn(runWaves, services) 
+	-- then we run the waves on a separate thread so the function return immediatly and dont block the caller's initialization 
+	-- this allows the initialization script to continue setting up other game systems without waiting for the entire wave sequence to finish
 end
 
 return WaveService
