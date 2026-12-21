@@ -25,13 +25,13 @@ export type WaveState = {
 
 -- dependencies are passed through dependency injection when Start() is called
 export type Dependencies = {
-	MobTemplates: Folder, -- folder containing the mob templates
-	MobFolder: Folder, -- folder containing the mobs
-	Waypoints: Folder, -- folder containing the waypoints
-	UpdateHealthbar: RemoteEvent, -- remote event to update the healthbar (for the boss)
-	UpdateStatus: RemoteEvent, -- remote event to update the status (the text above)
-	HideHealthbar: RemoteEvent, -- remote event to hide the healthbar (for the boss)
-	-- CollisionService is typed as any because it is an external service whose api is not defined inside this module
+	MobTemplates: Folder, -- provides the model assets cloned whenever a mob is spawned
+	MobFolder: Folder, -- holds active mob instances and is used to determine when a wave is fully cleared
+	Waypoints: Folder, -- provides the ordered path that spawned mobs must follow
+	UpdateHealthbar: RemoteEvent, -- synchronizes the boss health with the health bar displayed on clients
+	UpdateStatus: RemoteEvent, -- sends wave progression and completion messages to every client
+	HideHealthbar: RemoteEvent, -- removes the boss health bar from client interfaces when the boss is defeated
+	-- collision handling is delegated to an external service to keep physics rules centralized
 	CollisionService: any,
 }
 
@@ -105,20 +105,20 @@ local MobTemplateNames: {[string]: string} = {
 	["Boss"] = "Boss",
 }
 
--- a function to get the total mobs count of a wave
--- used to initialize WaveState.total
+-- converts the per mob counts defined in a wave into a single total.
+-- this value is used to initialize WaveState.total
 local function getMobCount(mobCounts: {[string]: number}): number
 	local total = 0
 	
-	-- for each mob...
 	for _, count in pairs(mobCounts) do
-		total += count -- add the count to the total
+		total += count
 	end
 
 	return total
 end
 
--- a function to get the count of alive mobs in a folder
+-- counts living humanoids inside the active mob container
+-- dead models are intentionally kept in MobFolder during their death animation
 local function getAliveMobCount(mobFolder: Folder): number
 	local total = 0
 
@@ -134,7 +134,7 @@ local function getAliveMobCount(mobFolder: Folder): number
 	return total
 end
 
--- return the waypoints in the correct order along the path
+-- build an ordered waypoint sequence that every spawned mob can use to follow the same route
 local function getSortedWaypoints(waypointFolder: Folder): {BasePart}
 	local waypoints = {}
 	
@@ -146,7 +146,7 @@ local function getSortedWaypoints(waypointFolder: Folder): {BasePart}
 		end
 	end
 	
-	-- sort the waypoints by their name
+	-- sorting is required because the default ordering of GetChildren() is not guaranteed
 	table.sort(waypoints, function(left, right)
 		local leftIndex = tonumber(left.Name) or math.huge -- we add math.huge to avoid nil values
 		local rightIndex = tonumber(right.Name) or math.huge
@@ -161,18 +161,18 @@ local function getSortedWaypoints(waypointFolder: Folder): {BasePart}
 	return waypoints
 end
 
--- a function to shuffle a table
+-- a function to shuffle a table to randomize the spawning order of the mobs
 local function shuffle(items: {string})
-	-- for each item in the table... we start from the last item and go to the first one
 	for index = #items, 2, -1 do
-		local swapIndex = math.random(index) -- pick a random index
+		local swapIndex = math.random(index) -- restrict the random selection to the remaining unprocessed portion of the array
 		items[index], items[swapIndex] = items[swapIndex], items[index] -- swap the items
 	end
 end
 
--- a function to create a list of mobs to spawn
+-- Expands the mob count configuration into an individual entry for each mob. This gives the spawning loop a sequential 
+-- list to iterate through while keeping the wave configuration independent from the actual spawning implementation
 local function createSpawnList(mobCounts: {[string]: number}, shouldShuffle: boolean): {string}
-	local spawnList = {} -- create a table which gonna contains the mobs
+	local spawnList = {} -- stores one entry per mob instance rather than one entry per mob type
 
 	-- for each mob in mobCounts...
 	for mobName, count in pairs(mobCounts) do
@@ -183,7 +183,8 @@ local function createSpawnList(mobCounts: {[string]: number}, shouldShuffle: boo
 		end
 	end
 
-	-- if this is true we suffle the table
+	-- randomize the expanded list when requested, allowing different mob types
+	-- to spawn in varying orders without modifying the original wave configuration
 	if shouldShuffle then
 		shuffle(spawnList)
 	end
@@ -191,38 +192,32 @@ local function createSpawnList(mobCounts: {[string]: number}, shouldShuffle: boo
 	return spawnList
 end
 
--- this function validate the waves & protects the whole module from silently producing broken gameplay
+-- startup validation on wave definitions, waypoint configuration, and required mob assets
+-- failing from the begining prevents invalid data from reaching the spawning and movement systems
 local function validateWaves(services: Dependencies)
-	assert(#Waves > 0, "At least one wave must be configured") -- it should not be empty
-	-- no waypoints found
+	assert(#Waves > 0, "At least one wave must be configured") 
 	assert(#getSortedWaypoints(services.Waypoints) > 0, "No valid waypoints were found")
 
-	-- for each wave
 	for _, wave in ipairs(Waves) do
-		-- if the wave has no name
 		assert(type(wave.name) == "string" and wave.name ~= "", "Every wave needs a name")
 		
-		-- for each mob in the wave...
 		for mobName, count in pairs(wave.mobs) do
-			-- the count should not be negative or a decimal
 			assert(type(count) == "number" and count >= 0 and count % 1 == 0, "Wave counts must be non-negative integers")
 			
-			-- every mob name must map to a template name
 			local templateName = MobTemplateNames[mobName]
 			assert(templateName ~= nil, "Unknown mob type in wave configuration: " .. mobName)
 			
 			local template = services.MobTemplates:FindFirstChild(templateName)
-			-- if the template is not a model
 			assert(template and template:IsA("Model"), "Missing mob template: " .. templateName)
-			-- humanoid is required obviously (track health, implement movement...))
 			assert(template:FindFirstChildOfClass("Humanoid") ~= nil, "Mob template has no Humanoid: " .. templateName)
 		end
 	end
 end
 
--- function to broadcast the wave status to every client
+-- synchronizes the server wave progression state with every connected client
+-- clients only receive the information needed to display the corresponding text status
 local function updateWaveStatus(services: Dependencies, state: WaveState)
-	-- get the remaining mobs count
+	-- clamp the displayed value to prevent invalid counts from reaching the client ui
 	local remaining = math.clamp(state.remaining, 0, state.total)
 	-- send to the clients the wave status to update the ui
 	services.UpdateStatus:FireAllClients(
@@ -230,20 +225,19 @@ local function updateWaveStatus(services: Dependencies, state: WaveState)
 	)
 end
 
--- a function to move the mob to the next position (which is target)
+-- handles one waypoint movement using Humanoid:MoveTo() and MoveToFinished.
+-- each attempt has a limited duration and can be retried if the jumanoid fails
+-- to reach its destination, preventing ordinary mobs from blocking wave progression
 local function waitForMoveTo(mob: Model, humanoid: Humanoid, target: Vector3): boolean
 	-- we allow MOVE_RETRY_LIMIT (in this case 3) if the mob hasn't completed its movement
 	for _ = 1, MOVE_RETRY_LIMIT do
-		-- if the mob is dead or destroyed we return false
 		if humanoid.Health <= 0 or not mob.Parent then
 			return false
 		end
 		
-		-- variables to check if the movement is completed
 		local completed = false
 		local reached = false
 		
-		-- check if the movement is completed
 		local connection = humanoid.MoveToFinished:Connect(function(didReach: boolean)
 			completed = true
 			reached = didReach
@@ -255,18 +249,17 @@ local function waitForMoveTo(mob: Model, humanoid: Humanoid, target: Vector3): b
 		-- start moving
 		humanoid:MoveTo(target)
 		
-		-- we add a timeout to prevent the mob from getting stuck (8.5 seconds)
+		-- use a deadline to guarantee that this attempt terminates even if MoveToFinished never fires
 		local deadline = os.clock() + MOVE_TIMEOUT
 		
-		-- wait for the movement to complete or timeout
 		while humanoid.Health > 0 and mob.Parent and not completed and os.clock() < deadline do
 			task.wait(MOVE_WAIT_INTERVAL)
 		end
 		
-		-- the loop may have ended because the mob died, was destroyed, timed out, or bc MoveToFinished fired
+		--disconnect the listener after every attempt to prevent unused event connections
+		-- from accumulating when movement fails and another attempt is started
 		connection:Disconnect()
 		
-		-- we return true if the movement is completed and reached
 		if completed and reached then
 			return true
 		end
@@ -275,34 +268,37 @@ local function waitForMoveTo(mob: Model, humanoid: Humanoid, target: Vector3): b
 	return false
 end
 
--- function to move a mob along the full waypoint path
+
+-- controls a mob complete navigation lifecycle by processing waypoints sequentially
+-- each movement is delegated to waitForMoveTo(), while this function handles
+-- each mob specific rules, failed navigation..
 local function moveMob(mob: Model, humanoid: Humanoid, waypoints: {BasePart}, services: Dependencies, state: WaveState)
 	-- for each waypoint in the waypoints list...
 	for _, waypoint in ipairs(waypoints) do
-		-- if the mob is dead or destroyed we return (we exit the loop)
+		-- stop navigation as soon as the mob is no longer alive or has been removed
 		if humanoid.Health <= 0 or not mob.Parent then
 			return
 		end
 		
 		-- a slow boss can need more than the normal retry for a long waypoint.
 		-- so we continue trying while it is alive instead of counting it
-		local reached = waitForMoveTo(mob, humanoid, waypoint.Position) -- we wait for the movement to complete
-		if mob:GetAttribute("MobType") == "Boss" then -- if the mob is a boss
-			while not reached and mob.Parent and humanoid.Health > 0 do -- if alive and not reached
+		local reached = waitForMoveTo(mob, humanoid, waypoint.Position)
+		if mob:GetAttribute("MobType") == "Boss" then 
+			while not reached and mob.Parent and humanoid.Health > 0 do
 				task.wait(0.5)
-				if mob.Parent and humanoid.Health > 0 then -- if the mob is not destroyed
-					reached = waitForMoveTo(mob, humanoid, waypoint.Position) -- we try again
+				if mob.Parent and humanoid.Health > 0 then 
+					reached = waitForMoveTo(mob, humanoid, waypoint.Position)
 				end
 			end
-			if not reached then return end -- if the mob is not reached, we return
+			if not reached then return end
 			
-		elseif not reached then -- if the mob is not reached the waypoint
-			if humanoid.Health > 0 and mob.Parent then -- if the mob is not dead or destroyed
-				-- we decrease the remaining mobs count and update the wave status
+		elseif not reached then
+			if humanoid.Health > 0 and mob.Parent then 
+				-- regular mobs are removed after exhausting their movement retries
 				warn("Mob could not reach waypoint " .. waypoint.Name .. ": " .. mob.Name)
 				state.remaining = math.max(state.remaining - 1, 0)
 				updateWaveStatus(services, state)
-				mob:Destroy() -- we delete the mob
+				mob:Destroy()
 			end
 			return
 		end
@@ -310,8 +306,8 @@ local function moveMob(mob: Model, humanoid: Humanoid, waypoints: {BasePart}, se
 		task.wait(MOVE_WAIT_INTERVAL) -- wait
 	end
 	
-	-- when the mob reached the end of the waypoints
-	-- we check if the mob is alive and not destroyed
+	-- handle the final waypoint separately because reaching the end of the path
+	-- has different consequences depending on whether the mob is a boss or a regular mob.
 	if mob.Parent and humanoid.Health > 0 then
 		if mob:GetAttribute("MobType") == "Boss" then
 			-- wait at the end of the path until towers actually defeat the boss.
